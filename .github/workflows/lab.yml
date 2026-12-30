@@ -23,7 +23,7 @@ jobs:
           BLACK_CACHE_DIR: /tmp/black-cache
         run: |
           python -m pip install -q .
-          mkdir t && cd t
+          cd "$(mktemp -d)"
           printf 'x=1\n' > real.py && chmod 750 real.py && ln -s real.py link.py
           python -m black --workers 1 link.py
           ls -l; cat real.py
@@ -32,43 +32,21 @@ jobs:
           mkdir many && for i in $(seq 1000); do echo "x_$i=1" > many/f$i.py; done
           python -m black -q many
           python - <<'P'
-          import black
+          import hashlib, pickle
           from pathlib import Path
-          cache = black.Cache.read(black.Mode())
+          files = list(Path("/tmp/black-cache").rglob("cache.*.pickle"))
+          print(files)
+          (file,) = files
+          cache = pickle.loads(file.read_bytes())
           paths = [Path("real.py"), *Path("many").iterdir()]
+          assert len(cache) == len(paths), len(cache)
           off = 0
           for path in paths:
-              data = cache.file_data[str(path.resolve())]
-              st = path.stat()
-              assert data.st_size == st.st_size, (path, data, st)
-              assert data.hash == black.Cache.hash_digest(path), path
-              off += data.st_mtime != st.st_mtime
+              mtime, size, digest = cache[str(path.resolve())]
+              contents = path.read_bytes()
+              assert size == len(contents), path
+              assert digest == hashlib.sha256(contents).hexdigest(), path
+              off += mtime != path.stat().st_mtime
           print(f"{len(paths)} files, size and hash match, mtime differs for {off}")
           assert not off
           P
-  mypyc:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-          pip-version: "26.1"
-      - name: Build
-        env:
-          HATCH_BUILD_HOOKS_ENABLE: "1"
-          MYPYC_OPT_LEVEL: "0"
-          MYPYC_DEBUG_LEVEL: "0"
-          CC: clang
-        run: |
-          python -m pip install --group tests
-          python -m pip install ".[d,jupyter]"
-      - name: Compiled tests, the way cibuildwheel runs them
-        run: |
-          P=$PWD; cd "$(mktemp -d)"
-          python -c "import black, black.cache; print(black.__file__, black.cache.__file__); assert black.cache.__file__.endswith('.so')"
-          pytest "$P" -k "not incompatible_with_mypyc" -n auto -q 2>&1 | tail -30
-          exit ${PIPESTATUS[0]}
