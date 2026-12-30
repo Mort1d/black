@@ -1,0 +1,100 @@
+name: lab
+on:
+  push:
+    branches: ['lab/**']
+permissions:
+  contents: read
+env:
+  PIP_UPLOADED_PRIOR_TO: P2D
+  UV_EXCLUDE_NEWER: P2D
+jobs:
+  test:
+    name: ${{ matrix.code }} ${{ matrix.os }} ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [fix]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.14"]
+        include:
+          - {code: main, os: ubuntu-latest, python: "3.14"}
+          - {code: before, os: ubuntu-latest, python: "3.14"}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - if: matrix.code == 'main'
+        run: git checkout fc02696633276812776c32b95fa29794f3273d73 -- src
+      - if: matrix.code == 'before'
+        run: git checkout 56a7f55f87cb37a19859d162abf9d7391b9407d9 -- src
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+          pip-version: "26.1"
+      - run: python -m pip install --group tox
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          tox -e ci-py$(echo ${{ matrix.python }} | tr -d .) -- --color=no 2>&1 | tee log.txt
+      - name: Summary
+        if: always()
+        run: grep -E "^(FAILED|ERROR)|(passed|failed).* in " log.txt || tail -30 log.txt
+      - name: Permissions, symlink and mtime
+        if: always() && runner.os != 'Windows'
+        run: |
+          python -m pip install -q .
+          mkdir t && cd t
+          printf 'x=1\n' > real.py && chmod 750 real.py && ln -s real.py link.py
+          python -m black --workers 1 link.py
+          ls -l; cat real.py
+          test -L link.py && test "$(cat real.py)" = "x = 1"
+          python -c "import os; assert oct(os.stat('real.py').st_mode & 0o777) == '0o750'"
+          python - <<'P'
+          import black
+          from pathlib import Path
+          cache = black.Cache.read(black.Mode())
+          (data,) = cache.file_data.values()
+          assert data.st_mtime == Path("real.py").stat().st_mtime, data
+          print("mode, symlink and mtime are kept")
+          P
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python -m pip install -q pre-commit && pre-commit run --show-diff-on-failure --files src/black/*.py tests/test_black.py tests/test_schedule_formatting.py CHANGES.md
+  mypyc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          pip-version: "26.1"
+      - name: Build
+        env:
+          HATCH_BUILD_HOOKS_ENABLE: "1"
+          MYPYC_OPT_LEVEL: "0"
+          MYPYC_DEBUG_LEVEL: "0"
+          CC: clang
+        run: |
+          python -m pip install --group tests
+          python -m pip install ".[d,jupyter]"
+      - name: Compiled tests
+        run: |
+          set -o pipefail
+          mv src src_unused
+          python -m black --version
+          python -c "import black, black.cache; print(black.__file__, black.cache.__file__)"
+          pytest . -k "not incompatible_with_mypyc" -n auto -q 2>&1 | tail -30
